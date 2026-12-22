@@ -52,6 +52,8 @@ impl<'a> SolanaConditionEvaluator<'a> {
 		match operator {
 			ComparisonOperator::Eq => Ok(lhs_str == rhs_str),
 			ComparisonOperator::Ne => Ok(lhs_str != rhs_str),
+			ComparisonOperator::StartsWith => Ok(lhs_str.starts_with(rhs_str)),
+			ComparisonOperator::EndsWith => Ok(lhs_str.ends_with(rhs_str)),
 			ComparisonOperator::Contains => Ok(lhs_str.contains(rhs_str)),
 			_ => Err(EvaluationError::type_mismatch(
 				format!(
@@ -342,6 +344,32 @@ mod tests {
 				&LiteralValue::str("Tokenkeg")
 			)
 			.unwrap());
+	}
+
+	#[test]
+	fn test_string_starts_with_and_ends_with() {
+		let args = create_test_args();
+		let evaluator = SolanaConditionEvaluator::new(&args);
+
+		// Base58 values are case-sensitive, so a different casing must not match
+		for (operator, literal, expected) in [
+			(ComparisonOperator::StartsWith, "Tokenkeg", true),
+			(ComparisonOperator::StartsWith, "tokenkeg", false),
+			(ComparisonOperator::StartsWith, "VQ5DA", false),
+			(ComparisonOperator::EndsWith, "VQ5DA", true),
+			(ComparisonOperator::EndsWith, "vq5da", false),
+			(ComparisonOperator::EndsWith, "Tokenkeg", false),
+		] {
+			let result = evaluator
+				.compare_final_values(
+					"pubkey",
+					"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+					&operator,
+					&LiteralValue::str(literal),
+				)
+				.unwrap();
+			assert_eq!(result, expected, "{:?} {}", operator, literal);
+		}
 	}
 
 	#[test]

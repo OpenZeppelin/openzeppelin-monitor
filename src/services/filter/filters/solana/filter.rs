@@ -1421,6 +1421,38 @@ mod tests {
 	}
 
 	#[test]
+	fn test_find_matching_transaction_expression_string_prefix_and_suffix() {
+		let filter: SolanaBlockFilter<()> = SolanaBlockFilter {
+			_client: PhantomData,
+		};
+
+		let mut transaction = create_test_transaction_with_logs(vec![]);
+		transaction.0.signature = "5xTestSignature".to_string();
+
+		for (expression, expected) in [
+			("signature starts_with '5x'", true),
+			("signature starts_with '5X'", false),
+			("signature ends_with 'Signature'", true),
+			("signature ends_with '5x'", false),
+			// The accounts value is wrapped in pipes: `|<address>|`
+			("accounts starts_with '|Tokenkeg'", true),
+			("accounts starts_with 'Tokenkeg'", false),
+			("accounts ends_with 'VQ5DA|'", true),
+			("accounts ends_with 'VQ5DA'", false),
+		] {
+			let monitor = create_test_monitor_with_transactions(vec![(
+				TransactionStatus::Any,
+				Some(expression),
+			)]);
+
+			let mut matched_transactions = Vec::new();
+			filter.find_matching_transaction(&transaction, &monitor, &mut matched_transactions);
+
+			assert_eq!(!matched_transactions.is_empty(), expected, "{}", expression);
+		}
+	}
+
+	#[test]
 	fn test_find_matching_transaction_is_success_expression() {
 		let filter: SolanaBlockFilter<()> = SolanaBlockFilter {
 			_client: PhantomData,
