@@ -1205,6 +1205,9 @@ async fn test_http_error_all_endpoints_fail_does_not_loop() {
 	}
 }
 
+/// Reply to the `GET` connection probe of `MockTransport`
+const PROBE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
 /// Starts a server that answers the `GET` connection probe of `MockTransport` but closes the
 /// connection on `POST` without a response, which the client reports as a network error.
 /// Returns the server URL and the number of `POST` requests received.
@@ -1232,9 +1235,7 @@ async fn start_server_dropping_post_batches(batch_size: usize) -> (String, Arc<A
 					pending_posts.clear();
 				}
 			} else {
-				let _ = stream
-					.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-					.await;
+				let _ = stream.write_all(PROBE_RESPONSE).await;
 			}
 		}
 	});
@@ -1306,4 +1307,70 @@ async fn test_concurrent_failures_rotate_once() {
 	assert!(matches!(second, Err(TransportError::Network(_))));
 	assert_eq!(posts_a.load(Ordering::SeqCst), 2);
 	assert_eq!(posts_b.load(Ordering::SeqCst), 2);
+}
+
+/// Serves `listener` like `start_server_dropping_posts`, but before closing a `POST` connection it
+/// rotates `manager` until `target_url` is active, as other failing requests would.
+fn drop_posts_after_rotating_to(
+	listener: TcpListener,
+	manager: HttpEndpointManager,
+	target_url: String,
+) {
+	tokio::spawn(async move {
+		while let Ok((mut stream, _)) = listener.accept().await {
+			let mut buffer = [0u8; 1024];
+			let read = stream.read(&mut buffer).await.unwrap_or(0);
+			if buffer[..read].starts_with(b"POST") {
+				while *manager.active_url.read().await != target_url {
+					manager.try_rotate_url(&MockTransport::new()).await.unwrap();
+				}
+			} else {
+				let _ = stream.write_all(PROBE_RESPONSE).await;
+			}
+		}
+	});
+}
+
+/// Other requests can move the shared active URL past an endpoint while a request is waiting for
+/// a response. The request must still reach the endpoint it has not tried instead of going back
+/// and forth between the ones that already failed.
+#[tokio::test]
+async fn test_untried_endpoint_is_reached_despite_concurrent_rotations() {
+	let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url_a = format!("http://{}", listener_a.local_addr().unwrap());
+	let url_b = format!("http://{}", listener_b.local_addr().unwrap());
+
+	let mut server_c = Server::new_async().await;
+	let mock_c = server_c
+		.mock("POST", "/")
+		.with_status(200)
+		.with_body(r#"{"jsonrpc": "2.0", "result": "success", "id": 1}"#)
+		.expect(1)
+		.create_async()
+		.await;
+
+	let manager = HttpEndpointManager::new(
+		get_mock_client_builder(),
+		url_a.as_ref(),
+		vec![url_b.clone(), server_c.url()],
+		TEST_NETWORK_SLUG.to_string(),
+		&[],
+	);
+
+	// While the request is on A the others rotate to B, and while it is on B they rotate
+	// through C back to A.
+	drop_posts_after_rotating_to(listener_a, manager.clone(), url_b);
+	drop_posts_after_rotating_to(listener_b, manager.clone(), url_a);
+
+	let result = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		manager.send_raw_request(&MockTransport::new(), "eth_blockNumber", None::<Value>),
+	)
+	.await
+	.expect("send_raw_request must not cycle between endpoints that already failed")
+	.unwrap();
+
+	assert_eq!(result["result"], "success");
+	mock_c.assert();
 }
