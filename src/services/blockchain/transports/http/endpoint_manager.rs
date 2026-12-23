@@ -24,6 +24,8 @@ use crate::services::blockchain::transports::{
 /// * `active_url` - The current active URL
 /// * `fallback_urls` - A list of fallback URLs to rotate to
 /// * `client` - The client to use for the endpoint manager
+/// * `total_unique_endpoints` - The number of distinct configured URLs. Rotation only reorders
+///   them, so this never changes.
 /// * `rotation_lock` - A lock for managing the rotation process
 /// * `network_slug` - The network identifier for metrics labeling
 /// * `non_rotating_jsonrpc_codes` - JSON-RPC error codes that should not trigger endpoint
@@ -32,6 +34,7 @@ use crate::services::blockchain::transports::{
 pub struct EndpointManager {
 	pub active_url: Arc<RwLock<String>>,
 	pub fallback_urls: Arc<RwLock<Vec<String>>>,
+	total_unique_endpoints: usize,
 	client: ClientWithMiddleware,
 	rotation_lock: Arc<tokio::sync::Mutex<()>>,
 	network_slug: String,
@@ -71,9 +74,17 @@ impl EndpointManager {
 		network_slug: String,
 		non_rotating_jsonrpc_codes: &'static [i64],
 	) -> Self {
+		let total_unique_endpoints = fallback_urls
+			.iter()
+			.map(String::as_str)
+			.chain([active_url])
+			.collect::<HashSet<_>>()
+			.len();
+
 		Self {
 			active_url: Arc::new(RwLock::new(active_url.to_string())),
 			fallback_urls: Arc::new(RwLock::new(fallback_urls)),
+			total_unique_endpoints,
 			rotation_lock: Arc::new(tokio::sync::Mutex::new(())),
 			client,
 			network_slug,
@@ -104,6 +115,38 @@ impl EndpointManager {
 	) -> Result<String, TransportError> {
 		// Acquire the rotation lock to prevent concurrent rotations
 		let _guard = self.rotation_lock.lock().await;
+		self.rotate_url_locked(transport).await
+	}
+
+	/// Rotates away from `failed_url`, unless another request has already done so
+	///
+	/// Without this check, two requests that fail on the same URL would rotate twice, which can
+	/// lead straight back to the URL that just failed.
+	///
+	/// # Arguments
+	/// * `failed_url` - The URL the caller's request failed on
+	/// * `transport` - The transport client implementing the RotatingTransport trait
+	///
+	/// # Returns
+	/// * `Result<String, TransportError>` - The active URL to use next or an error
+	async fn rotate_away_from<T: RotatingTransport>(
+		&self,
+		failed_url: &str,
+		transport: &T,
+	) -> Result<String, TransportError> {
+		let _guard = self.rotation_lock.lock().await;
+		let active_url = self.active_url.read().await.clone();
+		if active_url != failed_url {
+			return Ok(active_url);
+		}
+		self.rotate_url_locked(transport).await
+	}
+
+	/// Performs the rotation. The caller must hold `rotation_lock`.
+	async fn rotate_url_locked<T: RotatingTransport>(
+		&self,
+		transport: &T,
+	) -> Result<String, TransportError> {
 		let initial_active_url = self.active_url.read().await.clone();
 		let current_fallbacks_snapshot = self.fallback_urls.read().await.clone();
 
@@ -272,16 +315,7 @@ impl EndpointManager {
 		method: &str,
 		params: Option<P>,
 	) -> Result<Value, TransportError> {
-		// Cap rotations per request: count distinct configured endpoints (active + unique
-		// fallbacks) so we can stop once each has been tried once.
-		let total_unique_endpoints = {
-			let mut endpoints: HashSet<String> = HashSet::new();
-			endpoints.insert(self.active_url.read().await.clone());
-			for url in self.fallback_urls.read().await.iter() {
-				endpoints.insert(url.clone());
-			}
-			endpoints.len()
-		};
+		// Endpoints this request has tried, so we can stop once each has been tried once.
 		let mut tried_urls: HashSet<String> = HashSet::new();
 
 		loop {
@@ -376,7 +410,7 @@ impl EndpointManager {
 
 								// Stop once every distinct endpoint has been tried; otherwise
 								// healthy-but-erroring endpoints would cycle forever.
-								if tried_urls.len() >= total_unique_endpoints {
+								if tried_urls.len() >= self.total_unique_endpoints {
 									return Err(TransportError::rpc_error(
 										code,
 										message,
@@ -391,7 +425,10 @@ impl EndpointManager {
 									"jsonrpc_error",
 								);
 
-								match self.try_rotate_url(transport).await {
+								match self
+									.rotate_away_from(&current_url_snapshot, transport)
+									.await
+								{
 									Ok(_new_url) => continue, // Retry on the new active URL
 									Err(rotation_error) => {
 										return Err(TransportError::rpc_error(
@@ -421,7 +458,7 @@ impl EndpointManager {
 									current_host_snapshot,
 								);
 
-								if tried_urls.len() >= total_unique_endpoints {
+								if tried_urls.len() >= self.total_unique_endpoints {
 									return Err(TransportError::rpc_error(
 										0,
 										"Malformed JSON-RPC envelope",
@@ -436,7 +473,10 @@ impl EndpointManager {
 									"jsonrpc_error",
 								);
 
-								match self.try_rotate_url(transport).await {
+								match self
+									.rotate_away_from(&current_url_snapshot, transport)
+									.await
+								{
 									Ok(_new_url) => continue,
 									Err(rotation_error) => {
 										return Err(TransportError::rpc_error(
@@ -486,7 +526,7 @@ impl EndpointManager {
 
 							// Stop once every distinct endpoint has been tried. The client already
 							// retried transient statuses (408, 429, 5xx) on each of them.
-							if tried_urls.len() >= total_unique_endpoints {
+							if tried_urls.len() >= self.total_unique_endpoints {
 								return Err(TransportError::http(
 									status,
 									current_url_snapshot.clone(),
@@ -513,7 +553,10 @@ impl EndpointManager {
 								rotation_reason,
 							);
 
-							match self.try_rotate_url(transport).await {
+							match self
+								.rotate_away_from(&current_url_snapshot, transport)
+								.await
+							{
 								Ok(_new_url) => {
 									continue; // Retry on the new active URL
 								}
@@ -557,7 +600,7 @@ impl EndpointManager {
 					);
 
 					// Stop once every distinct endpoint has been tried
-					if tried_urls.len() >= total_unique_endpoints {
+					if tried_urls.len() >= self.total_unique_endpoints {
 						return Err(TransportError::network(
 							network_error.to_string(),
 							None,
@@ -572,7 +615,10 @@ impl EndpointManager {
 					);
 
 					// Attempt rotation on network errors
-					match self.try_rotate_url(transport).await {
+					match self
+						.rotate_away_from(&current_url_snapshot, transport)
+						.await
+					{
 						Ok(new_url) => {
 							tracing::debug!(
 								"Rotation successful after network error, retrying request on new URL: '{}'",

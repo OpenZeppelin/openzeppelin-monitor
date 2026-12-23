@@ -1209,17 +1209,28 @@ async fn test_http_error_all_endpoints_fail_does_not_loop() {
 /// connection on `POST` without a response, which the client reports as a network error.
 /// Returns the server URL and the number of `POST` requests received.
 async fn start_server_dropping_posts() -> (String, Arc<AtomicUsize>) {
+	start_server_dropping_post_batches(1).await
+}
+
+/// Like `start_server_dropping_posts`, but keeps `POST` connections open until `batch_size` of
+/// them have arrived and then closes them together, so concurrent requests fail at the same time.
+async fn start_server_dropping_post_batches(batch_size: usize) -> (String, Arc<AtomicUsize>) {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let post_count = Arc::new(AtomicUsize::new(0));
 	let counter = post_count.clone();
 
 	tokio::spawn(async move {
+		let mut pending_posts = Vec::new();
 		while let Ok((mut stream, _)) = listener.accept().await {
 			let mut buffer = [0u8; 1024];
 			let read = stream.read(&mut buffer).await.unwrap_or(0);
 			if buffer[..read].starts_with(b"POST") {
 				counter.fetch_add(1, Ordering::SeqCst);
+				pending_posts.push(stream);
+				if pending_posts.len() == batch_size {
+					pending_posts.clear();
+				}
 			} else {
 				let _ = stream
 					.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
@@ -1263,4 +1274,36 @@ async fn test_network_error_all_endpoints_fail_does_not_loop() {
 	);
 	assert_eq!(posts_a.load(Ordering::SeqCst), 1);
 	assert_eq!(posts_b.load(Ordering::SeqCst), 1);
+}
+
+/// Requests that fail on the same endpoint at the same time must rotate away from it only once.
+/// Two rotations would lead back to the endpoint that just failed, and the requests would never
+/// reach the other one.
+#[tokio::test]
+async fn test_concurrent_failures_rotate_once() {
+	let (url_a, posts_a) = start_server_dropping_post_batches(2).await;
+	let (url_b, posts_b) = start_server_dropping_post_batches(2).await;
+
+	let manager = HttpEndpointManager::new(
+		get_mock_client_builder(),
+		url_a.as_ref(),
+		vec![url_b],
+		TEST_NETWORK_SLUG.to_string(),
+		&[],
+	);
+	let transport = MockTransport::new();
+
+	let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		tokio::join!(
+			manager.send_raw_request(&transport, "eth_blockNumber", None::<Value>),
+			manager.send_raw_request(&transport, "eth_blockNumber", None::<Value>),
+		)
+	})
+	.await
+	.expect("concurrent requests must terminate when all endpoints fail");
+
+	assert!(matches!(first, Err(TransportError::Network(_))));
+	assert!(matches!(second, Err(TransportError::Network(_))));
+	assert_eq!(posts_a.load(Ordering::SeqCst), 2);
+	assert_eq!(posts_b.load(Ordering::SeqCst), 2);
 }
