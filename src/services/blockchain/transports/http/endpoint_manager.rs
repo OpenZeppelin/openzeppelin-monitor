@@ -484,6 +484,18 @@ impl EndpointManager {
 								);
 							}
 
+							// Stop once every distinct endpoint has been tried. The client already
+							// retried transient statuses (408, 429, 5xx) on each of them.
+							if tried_urls.len() >= total_unique_endpoints {
+								return Err(TransportError::http(
+									status,
+									current_url_snapshot.clone(),
+									error_body,
+									None,
+									None,
+								));
+							}
+
 							tracing::debug!(
 								"send_raw_request: HTTP status {} on '{}' triggers URL rotation attempt",
 								status,
@@ -544,13 +556,22 @@ impl EndpointManager {
 						network_error,
 					);
 
+					// Stop once every distinct endpoint has been tried
+					if tried_urls.len() >= total_unique_endpoints {
+						return Err(TransportError::network(
+							network_error.to_string(),
+							None,
+							None,
+						));
+					}
+
 					// Record endpoint rotation due to network error
 					crate::utils::metrics::record_endpoint_rotation(
 						&self.network_slug,
 						"network_error",
 					);
 
-					// Always attempt rotation on network errors
+					// Attempt rotation on network errors
 					match self.try_rotate_url(transport).await {
 						Ok(new_url) => {
 							tracing::debug!(
