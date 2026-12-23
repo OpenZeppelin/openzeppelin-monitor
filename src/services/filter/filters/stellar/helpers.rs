@@ -511,20 +511,9 @@ pub fn combine_u256(n: &UInt256Parts) -> String {
 /// # Returns
 /// A string representation of the combined 256-bit signed integer
 pub fn combine_i256(n: &Int256Parts) -> String {
-	// First create unsigned value from the limbs
+	// The limbs are the two's complement representation, so the sign comes from hi_hi
 	let unsigned = U256::from_limbs([n.lo_lo, n.lo_hi, n.hi_lo, n.hi_hi as u64]);
-
-	// If hi_hi is negative, we need to handle the sign
-	if n.hi_hi < 0 {
-		// Create I256 and negate if necessary
-		let signed = I256::from_raw(unsigned);
-		// If hi_hi was negative, we need to adjust the value
-		// by subtracting 2^256 from it
-		(-signed).to_string()
-	} else {
-		// If hi_hi was non-negative, we can use the unsigned value directly
-		I256::from_raw(unsigned).to_string()
-	}
+	I256::from_raw(unsigned).to_string()
 }
 
 /// Combines the parts of a UInt128 into a single string representation.
@@ -1438,6 +1427,33 @@ mod tests {
 				.unwrap(),
 			outputs: vec![].try_into().unwrap(),
 		})
+	}
+
+	#[test]
+	fn test_combine_i256_signed_values() {
+		let cases = [
+			(I256::MINUS_ONE, "-1"),
+			(I256::try_from(-1000).unwrap(), "-1000"),
+			(
+				I256::MIN,
+				"-57896044618658097711785492504343953926634992332820282019728792003956564819968",
+			),
+			(
+				I256::MAX,
+				"57896044618658097711785492504343953926634992332820282019728792003956564819967",
+			),
+		];
+
+		for (value, expected) in cases {
+			let [lo_lo, lo_hi, hi_lo, hi_hi] = value.into_raw().into_limbs();
+			let parts = Int256Parts {
+				hi_hi: hi_hi as i64,
+				hi_lo,
+				lo_hi,
+				lo_lo,
+			};
+			assert_eq!(combine_i256(&parts), expected);
+		}
 	}
 
 	#[test]

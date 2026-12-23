@@ -1,6 +1,6 @@
 //! Property-based tests for Stellar transaction matching and filtering helpers.
 
-use alloy::primitives::U256;
+use alloy::primitives::{I256, U256};
 use openzeppelin_monitor::services::filter::stellar_helpers::{
 	combine_i128, combine_i256, combine_u128, combine_u256, get_contract_spec_events,
 	get_contract_spec_with_event_parameters, get_kind_from_value, is_address, parse_sc_val,
@@ -291,16 +291,17 @@ proptest! {
 		lo_lo in any::<u64>(),
 		lo_hi in any::<u64>(),
 		hi_lo in any::<u64>(),
-		hi_hi in i64::MIN..-1i64, // Exclude -1 to avoid edge cases
+		hi_hi in i64::MIN..0i64,
 	) {
 		let parts = Int256Parts { lo_lo, lo_hi, hi_lo, hi_hi };
 		let result = combine_i256(&parts);
 
-		// When hi_hi is negative, result should typically be negative
-		// but there might be edge cases due to two's complement arithmetic
-		// So we just verify it's a valid decimal string
-		prop_assert!(result.chars().all(|c| c.is_ascii_digit() || c == '-'));
-		prop_assert!(!result.is_empty());
+		// The sign bit lives in hi_hi, so the result is always negative
+		prop_assert!(result.starts_with('-'), "Expected negative result, got: {}", result);
+
+		// Parsing the string back must give the original limbs
+		let parsed = I256::from_dec_str(&result).unwrap();
+		prop_assert_eq!(parsed.into_raw(), U256::from_limbs([lo_lo, lo_hi, hi_lo, hi_hi as u64]));
 	}
 
 	/// Test that combine_i256 produces positive strings when hi_hi is non-negative
