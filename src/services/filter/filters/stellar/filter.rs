@@ -1039,9 +1039,10 @@ mod tests {
 	use super::*;
 	use crate::{
 		models::{
-			AddressWithSpec, MatchConditions, Monitor, StellarContractInput,
-			StellarDecodedTransaction, StellarFormattedContractSpec, StellarTransaction,
-			StellarTransactionInfo, TransactionStatus,
+			AddressWithSpec, MatchConditions, Monitor, StellarContractEvent,
+			StellarContractEventParam, StellarContractInput, StellarDecodedTransaction,
+			StellarFormattedContractSpec, StellarTransaction, StellarTransactionInfo,
+			TransactionStatus,
 		},
 		utils::tests::stellar::monitor::MonitorBuilder,
 	};
@@ -1051,9 +1052,9 @@ mod tests {
 	use base64::engine::general_purpose::STANDARD as BASE64;
 	use stellar_xdr::curr::{
 		Asset, ContractId, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
-		Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, MuxedAccount, Operation,
-		OperationBody, PaymentOp, ScAddress, ScString, ScSymbol, ScVal, SequenceNumber, StringM,
-		Transaction, TransactionEnvelope, TransactionV1Envelope, Uint256, VecM,
+		Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Limits, MuxedAccount,
+		Operation, OperationBody, PaymentOp, ScAddress, ScString, ScSymbol, ScVal, SequenceNumber,
+		StringM, Transaction, TransactionEnvelope, TransactionV1Envelope, Uint256, VecM, WriteXdr,
 	};
 
 	fn create_test_filter() -> StellarBlockFilter<()> {
@@ -2354,6 +2355,127 @@ mod tests {
 		assert!(args[0].kind.contains("64"));
 		assert_eq!(args[0].value, "42");
 		assert!(!args[0].indexed);
+	}
+
+	#[test]
+	fn test_decoded_event_with_sized_bytes_matches_expression() {
+		let filter = create_test_filter();
+		let contract_address = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+		let encode = |bytes: [u8; 32]| {
+			ScVal::Bytes(bytes.to_vec().try_into().unwrap())
+				.to_xdr_base64(Limits::none())
+				.unwrap()
+		};
+
+		let event = create_test_stellar_event(
+			contract_address,
+			"tx_hash_123",
+			vec![encode_event_name("Commit"), encode([0xab; 32])],
+			Some(encode([0xcd; 32])),
+		);
+		let contract_specs = vec![(
+			contract_address.to_string(),
+			StellarFormattedContractSpec {
+				functions: vec![],
+				events: vec![StellarContractEvent {
+					name: "Commit".to_string(),
+					prefix_topics: vec!["Commit".to_string()],
+					params: vec![
+						StellarContractEventParam {
+							name: "id".to_string(),
+							kind: "Bytes32".to_string(),
+							location: StellarEventParamLocation::Indexed,
+						},
+						StellarContractEventParam {
+							name: "root".to_string(),
+							kind: "Bytes32".to_string(),
+							location: StellarEventParamLocation::Data,
+						},
+					],
+					signature: "Commit(Bytes32,Bytes32)".to_string(),
+				}],
+			},
+		)];
+
+		let decoded = filter.decode_events(
+			&vec![event],
+			&[normalize_address(contract_address)],
+			&contract_specs,
+		);
+		assert_eq!(decoded.len(), 1);
+		assert_eq!(decoded[0].event.signature, "Commit(Bytes32,Bytes32)");
+
+		let transaction =
+			create_test_transaction("SUCCESS", "tx_hash_123", 1, None, None, None, None, false);
+		let matching = format!("id == '{}' AND root starts_with 'cdcd'", "ab".repeat(32));
+		let not_matching = format!("id != '{}'", "ab".repeat(32));
+
+		for (expression, expected_matches) in [(matching, 1), (not_matching, 0)] {
+			let monitor = create_test_monitor(
+				vec![EventCondition {
+					signature: "Commit(Bytes32,Bytes32)".to_string(),
+					expression: Some(expression.clone()),
+				}],
+				vec![],
+				vec![],
+				vec![],
+			);
+			let mut matched_events = Vec::new();
+			let mut matched_args = StellarMatchArguments {
+				events: Some(Vec::new()),
+				functions: Some(Vec::new()),
+			};
+
+			filter.find_matching_events_for_transaction(
+				&decoded,
+				&transaction,
+				&monitor,
+				&mut matched_events,
+				&mut matched_args,
+			);
+
+			assert_eq!(matched_events.len(), expected_matches, "{}", expression);
+		}
+	}
+
+	#[test]
+	fn test_function_argument_with_sized_bytes_matches_expression() {
+		let filter = create_test_filter();
+		let contract = ContractId(Hash([0; 32]));
+		let contract_specs = vec![(
+			"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".to_string(),
+			StellarFormattedContractSpec {
+				functions: vec![StellarContractFunction {
+					signature: "commit(Bytes32)".to_string(),
+					name: "commit".to_string(),
+					inputs: vec![StellarContractInput {
+						name: "root".to_string(),
+						kind: "Bytes32".to_string(),
+						index: 0,
+					}],
+				}],
+				events: vec![],
+			},
+		)];
+		let operation = InvokeHostFunctionOp {
+			host_function: HostFunction::InvokeContract(InvokeContractArgs {
+				contract_address: ScAddress::Contract(contract),
+				function_name: ScSymbol("commit".try_into().unwrap()),
+				args: vec![ScVal::Bytes(vec![0xab; 32].try_into().unwrap())]
+					.try_into()
+					.unwrap(),
+			}),
+			auth: Default::default(),
+		};
+
+		let (parsed, spec) = process_invoke_host_function(&operation, Some(&contract_specs));
+		assert_eq!(parsed.function_signature, "commit(Bytes32)");
+
+		let spec = spec.unwrap();
+		let args = filter
+			.convert_arguments_to_match_param_entry(&parsed.arguments, Some(&spec.functions[0]));
+		let expression = format!("root == '{}'", "ab".repeat(32));
+		assert!(filter.evaluate_expression(&expression, &args).unwrap());
 	}
 
 	//////////////////////////////////////////////////////////////////////////////

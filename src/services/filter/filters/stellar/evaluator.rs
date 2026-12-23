@@ -13,6 +13,13 @@ use serde_json::Value as JsonValue;
 
 pub type StellarArgs = [StellarMatchParamEntry];
 
+/// Returns whether `kind` is a sized byte array such as `bytes32`, which is how `StellarType`
+/// prints `BytesN<32>`.
+fn is_sized_bytes_kind(kind: &str) -> bool {
+	kind.strip_prefix("bytes")
+		.is_some_and(|size| size.parse::<u32>().is_ok())
+}
+
 pub struct StellarConditionEvaluator<'a> {
 	args: &'a StellarArgs,
 }
@@ -568,6 +575,9 @@ impl ConditionEvaluator for StellarConditionEvaluator<'_> {
 			"u256" | "i256" => self.compare_large_int_as_string(lhs_str, operator, rhs_literal),
 			"string" | "symbol" | "address" | "bytes" => {
 				self.compare_string(base_type.as_str(), lhs_str, operator, rhs_literal)
+			}
+			kind if is_sized_bytes_kind(kind) => {
+				self.compare_string(kind, lhs_str, operator, rhs_literal)
 			}
 			"vec" => self.compare_vec(lhs_str, operator, rhs_literal),
 			"map" => self.compare_map(lhs_str, operator, rhs_literal),
@@ -1575,6 +1585,44 @@ mod tests {
 				&LiteralValue::str(r#"{"key1":"value1"}"#)
 			)
 			.unwrap());
+	}
+
+	/// `BytesN<n>` values, and any non-empty `Bytes` value decoded from an event, have kind "Bytes<n>"
+	#[test]
+	fn test_compare_final_values_with_sized_bytes() {
+		let evaluator = create_evaluator();
+		let value = "abcdef01";
+		let cases = [
+			(ComparisonOperator::Eq, "abcdef01", true),
+			(ComparisonOperator::Eq, "ABCDEF01", true),
+			(ComparisonOperator::Eq, "abcdef02", false),
+			(ComparisonOperator::Ne, "abcdef02", true),
+			(ComparisonOperator::Ne, "abcdef01", false),
+			(ComparisonOperator::StartsWith, "abcd", true),
+			(ComparisonOperator::StartsWith, "ef01", false),
+		];
+
+		for kind in ["Bytes", "Bytes4", "bytes4"] {
+			for (operator, rhs, expected) in &cases {
+				let result = evaluator
+					.compare_final_values(kind, value, operator, &LiteralValue::str(*rhs))
+					.unwrap();
+				assert_eq!(result, *expected, "{} {:?} {}", kind, operator, rhs);
+			}
+		}
+
+		// Only a size may follow "bytes"
+		for kind in ["BytesFoo", "Bytes4x", "Bytes-4"] {
+			assert!(matches!(
+				evaluator.compare_final_values(
+					kind,
+					value,
+					&ComparisonOperator::Eq,
+					&LiteralValue::str(value)
+				),
+				Err(EvaluationError::TypeMismatch(_))
+			));
+		}
 	}
 
 	#[test]
