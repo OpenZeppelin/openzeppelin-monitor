@@ -2409,8 +2409,15 @@ mod tests {
 			create_test_transaction("SUCCESS", "tx_hash_123", 1, None, None, None, None, false);
 		let matching = format!("id == '{}' AND root starts_with 'cdcd'", "ab".repeat(32));
 		let not_matching = format!("id != '{}'", "ab".repeat(32));
+		let matching_prefixed = format!("id == 0x{}", "ab".repeat(32));
+		let not_matching_prefixed = format!("id != '0x{}'", "ab".repeat(32));
 
-		for (expression, expected_matches) in [(matching, 1), (not_matching, 0)] {
+		for (expression, expected_matches) in [
+			(matching, 1),
+			(not_matching, 0),
+			(matching_prefixed, 1),
+			(not_matching_prefixed, 0),
+		] {
 			let monitor = create_test_monitor(
 				vec![EventCondition {
 					signature: "Commit(Bytes32,Bytes32)".to_string(),

@@ -13,11 +13,11 @@ use serde_json::Value as JsonValue;
 
 pub type StellarArgs = [StellarMatchParamEntry];
 
-/// Returns whether `kind` is a sized byte array such as `bytes32`, which is how `StellarType`
-/// prints `BytesN<32>`.
-fn is_sized_bytes_kind(kind: &str) -> bool {
+/// Returns whether `kind` is `bytes` or a sized byte array such as `bytes32`, which is how
+/// `StellarType` prints `BytesN<32>`.
+fn is_bytes_kind(kind: &str) -> bool {
 	kind.strip_prefix("bytes")
-		.is_some_and(|size| size.parse::<u32>().is_ok())
+		.is_some_and(|size| size.is_empty() || size.parse::<u32>().is_ok())
 }
 
 pub struct StellarConditionEvaluator<'a> {
@@ -331,6 +331,7 @@ impl<'a> StellarConditionEvaluator<'a> {
 	/// The comparison is case-insensitive for string and address types.
 	/// For address, it normalizes both sides before comparison.
 	/// For symbol and bytes, it performs a case-insensitive comparison.
+	/// For bytes, an optional `0x` prefix of the literal is ignored, as decoded values have none.
 	///
 	/// Arguments:
 	/// - lhs_kind: The kind of the left-hand side value.
@@ -342,7 +343,7 @@ impl<'a> StellarConditionEvaluator<'a> {
 	/// - true if the comparison is true, false otherwise.
 	pub fn compare_string(
 		&self,
-		lhs_kind: &str, // "string", "address", "symbol", "bytes"
+		lhs_kind: &str, // "string", "address", "symbol", "bytes", "bytes32"
 		lhs_str: &str,
 		operator: &ComparisonOperator,
 		rhs_literal: &LiteralValue<'_>,
@@ -371,7 +372,11 @@ impl<'a> StellarConditionEvaluator<'a> {
 			right_normalized = helpers::normalize_address(right_str);
 		} else {
 			left_normalized = lhs_str.to_lowercase();
-			right_normalized = right_str.to_lowercase();
+			let right_lowercase = right_str.to_lowercase();
+			right_normalized = match right_lowercase.strip_prefix("0x") {
+				Some(hex) if is_bytes_kind(lhs_kind) => hex.to_string(),
+				_ => right_lowercase,
+			};
 		}
 
 		tracing::debug!(
@@ -573,10 +578,10 @@ impl ConditionEvaluator for StellarConditionEvaluator<'_> {
 			"u128" => self.compare_numeric::<u128>(lhs_str, operator, rhs_literal),
 			"i128" => self.compare_numeric::<i128>(lhs_str, operator, rhs_literal),
 			"u256" | "i256" => self.compare_large_int_as_string(lhs_str, operator, rhs_literal),
-			"string" | "symbol" | "address" | "bytes" => {
+			"string" | "symbol" | "address" => {
 				self.compare_string(base_type.as_str(), lhs_str, operator, rhs_literal)
 			}
-			kind if is_sized_bytes_kind(kind) => {
+			kind if is_bytes_kind(kind) => {
 				self.compare_string(kind, lhs_str, operator, rhs_literal)
 			}
 			"vec" => self.compare_vec(lhs_str, operator, rhs_literal),
@@ -1600,6 +1605,15 @@ mod tests {
 			(ComparisonOperator::Ne, "abcdef01", false),
 			(ComparisonOperator::StartsWith, "abcd", true),
 			(ComparisonOperator::StartsWith, "ef01", false),
+			// An optional `0x` prefix of the literal is ignored
+			(ComparisonOperator::Eq, "0xabcdef01", true),
+			(ComparisonOperator::Eq, "0XABCDEF01", true),
+			(ComparisonOperator::Eq, "0xabcdef02", false),
+			(ComparisonOperator::Ne, "0xabcdef01", false),
+			(ComparisonOperator::Ne, "0xabcdef02", true),
+			(ComparisonOperator::StartsWith, "0xabcd", true),
+			(ComparisonOperator::EndsWith, "0xef01", true),
+			(ComparisonOperator::Contains, "0xcdef", true),
 		];
 
 		for kind in ["Bytes", "Bytes4", "bytes4"] {
@@ -1609,6 +1623,18 @@ mod tests {
 					.unwrap();
 				assert_eq!(result, *expected, "{} {:?} {}", kind, operator, rhs);
 			}
+		}
+
+		// The prefix is part of the value for text
+		for kind in ["String", "Symbol"] {
+			assert!(!evaluator
+				.compare_final_values(
+					kind,
+					value,
+					&ComparisonOperator::Eq,
+					&LiteralValue::str("0xabcdef01")
+				)
+				.unwrap());
 		}
 
 		// Only a size may follow "bytes"
