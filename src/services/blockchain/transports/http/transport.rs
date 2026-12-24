@@ -264,10 +264,12 @@ impl RotatingTransport for HttpTransportClient {
 		}
 	}
 
-	/// Updates the active endpoint URL
+	/// Checks that the client can use the new endpoint URL
 	///
 	/// This method is called when rotating to a new endpoint, typically
-	/// after a failure of the current endpoint.
+	/// after a failure of the current endpoint. The HTTP client is not bound
+	/// to a URL, so there is nothing to update here. The endpoint manager sets
+	/// the active URL once the rotation has succeeded.
 	///
 	/// # Arguments
 	/// * `url` - The new URL to use for subsequent requests
@@ -275,14 +277,7 @@ impl RotatingTransport for HttpTransportClient {
 	/// # Returns
 	/// * `Result<(), anyhow::Error>` - Success or error status
 	async fn update_client(&self, url: &str) -> Result<(), anyhow::Error> {
-		let parsed_url = Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid URL: {}", url))?;
-		// Normalize the URL by trimming trailing slash if present
-		let normalized_url = parsed_url.as_str().trim_end_matches('/');
-
-		// For HTTP client, we don't need to update the client itself
-		// We just need to update the endpoint manager's active URL
-		let mut active_url = self.endpoint_manager.active_url.write().await;
-		*active_url = normalized_url.to_string();
+		Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid URL: {}", url))?;
 		Ok(())
 	}
 }
