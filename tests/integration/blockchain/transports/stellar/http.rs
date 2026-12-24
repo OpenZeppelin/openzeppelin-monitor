@@ -84,7 +84,8 @@ async fn test_client_update_client() {
 	let result = client.update_client(&server2.url()).await;
 	assert!(result.is_ok(), "Update to valid URL should succeed");
 
-	assert_eq!(client.get_current_url().await, server2.url());
+	// Only the endpoint manager changes the active URL, once a rotation has succeeded
+	assert_eq!(client.get_current_url().await, server.url());
 
 	// Test invalid URL update
 	let result = client.update_client("invalid-url").await;
