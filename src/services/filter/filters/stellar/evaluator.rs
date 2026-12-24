@@ -374,7 +374,9 @@ impl<'a> StellarConditionEvaluator<'a> {
 			left_normalized = lhs_str.to_lowercase();
 			let right_lowercase = right_str.to_lowercase();
 			right_normalized = match right_lowercase.strip_prefix("0x") {
-				Some(hex) if is_bytes_kind(lhs_kind) => hex.to_string(),
+				Some(hex) if is_bytes_kind(lhs_kind) && !left_normalized.starts_with("0x") => {
+					hex.to_string()
+				}
 				_ => right_lowercase,
 			};
 		}
@@ -1623,6 +1625,18 @@ mod tests {
 					.unwrap();
 				assert_eq!(result, *expected, "{} {:?} {}", kind, operator, rhs);
 			}
+		}
+
+		// The prefix is kept when the value has one too
+		for operator in [ComparisonOperator::Eq, ComparisonOperator::StartsWith] {
+			assert!(evaluator
+				.compare_final_values(
+					"Bytes",
+					"0xabcdef01",
+					&operator,
+					&LiteralValue::str("0xabcdef01")
+				)
+				.unwrap());
 		}
 
 		// The prefix is part of the value for text
