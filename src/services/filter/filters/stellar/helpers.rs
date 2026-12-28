@@ -781,8 +781,9 @@ pub fn matches_condition_signature(condition: &str, signature: &str) -> bool {
 		condition == actual
 			|| matches!(
 				(condition.strip_prefix("bytes"), actual.strip_prefix("bytes")),
-				(Some(condition), Some(actual))
-					if actual.trim_start_matches(|c: char| c.is_ascii_digit()) == condition
+				// Only a delimiter may follow, a custom type can be called `BytesPacket`
+				(Some(delimiter @ ("," | ">" | ")")), Some(actual))
+					if actual.trim_start_matches(|c: char| c.is_ascii_digit()) == delimiter
 			)
 	}
 
@@ -2477,6 +2478,8 @@ mod tests {
 			("Message(Bytes)", "Message(Vec<Bytes40>)", false),
 			("Message(Bytes)", "Other(Bytes40)", false),
 			("bytes(U32)", "bytes32(U32)", false),
+			("Send(BytesPacket)", "Send(Bytes32Packet)", false),
+			("Send(BytesPacket)", "Send(BytesPacket)", true),
 			("Message", "Message(Bytes40)", false),
 			("Message", "message", true),
 		] {
