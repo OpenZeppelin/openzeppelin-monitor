@@ -1074,6 +1074,8 @@ functionName(Type1,Type2,...)
 <Callout>
 
 * Use capitalized type names: `Address`, `U32`, `U64`, `U128`, `I32`, `I64`, `I128`, `Bool`, `String`, `Bytes`, `Symbol`, `Vec`, `Map`
+* `Bytes` matches a value of any length. For a `BytesN<32>` parameter you can also write `Bytes32`
+* In an event signature, a length matches only values of that length, e.g. `Bytes40`. `Vec<Bytes>` and `Map<..., Bytes>` only match an event if all their bytes values have the same length
 * The contract specification (SEP-48) can be auto-fetched from the chain if not provided
 
 </Callout>

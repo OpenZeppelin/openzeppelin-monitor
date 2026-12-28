@@ -30,9 +30,9 @@ use crate::{
 			expression::{self, EvaluationError},
 			filters::stellar::evaluator::StellarConditionEvaluator,
 			stellar_helpers::{
-				are_same_signature, get_kind_from_value, normalize_address, parse_xdr_value,
-				parse_xdr_value_with_stellar_value, process_invoke_host_function,
-				unpack_stellar_value,
+				are_same_signature, get_kind_from_value, matches_condition_signature,
+				normalize_address, parse_xdr_value, parse_xdr_value_with_stellar_value,
+				process_invoke_host_function, unpack_stellar_value,
 			},
 			BlockFilter, FilterError,
 		},
@@ -397,7 +397,7 @@ impl<T> StellarBlockFilter<T> {
 							// Check function conditions
 							for condition in &monitor.match_conditions.functions {
 								// Check if function signature matches
-								if are_same_signature(
+								if matches_condition_signature(
 									&condition.signature,
 									&parsed_operation.function_signature,
 								) {
@@ -505,7 +505,7 @@ impl<T> StellarBlockFilter<T> {
 				// Find all matching conditions for this event
 				let matching_conditions =
 					monitor.match_conditions.events.iter().filter(|condition| {
-						are_same_signature(&condition.signature, &event.signature)
+						matches_condition_signature(&condition.signature, &event.signature)
 					});
 
 				for condition in matching_conditions {
@@ -1051,9 +1051,9 @@ mod tests {
 	use base64::engine::general_purpose::STANDARD as BASE64;
 	use stellar_xdr::curr::{
 		Asset, ContractId, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
-		Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, MuxedAccount, Operation,
-		OperationBody, PaymentOp, ScAddress, ScString, ScSymbol, ScVal, SequenceNumber, StringM,
-		Transaction, TransactionEnvelope, TransactionV1Envelope, Uint256, VecM,
+		Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Limits, MuxedAccount,
+		Operation, OperationBody, PaymentOp, ScAddress, ScString, ScSymbol, ScVal, SequenceNumber,
+		StringM, Transaction, TransactionEnvelope, TransactionV1Envelope, Uint256, VecM, WriteXdr,
 	};
 
 	fn create_test_filter() -> StellarBlockFilter<()> {
@@ -1697,6 +1697,105 @@ mod tests {
 	}
 
 	#[test]
+	fn test_find_matching_functions_with_bytes_of_any_length() {
+		let filter = create_test_filter();
+		let contract_address = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+		let normalized_contract_address = normalize_address(contract_address);
+
+		for (spec_type, length, conditions, expected_signature) in [
+			// No condition matches every call
+			("Bytes", 40, vec![], Some("send(Bytes)")),
+			("Bytes", 40, vec!["send(Bytes)"], Some("send(Bytes)")),
+			// The match uses the type of the spec, which has no length here
+			("Bytes", 40, vec!["send(Bytes40)"], None),
+			("Bytes32", 32, vec!["send(Bytes32)"], Some("send(Bytes32)")),
+			("Bytes32", 32, vec!["send(Bytes)"], Some("send(Bytes32)")),
+			("Bytes32", 32, vec!["send(Bytes40)"], None),
+		] {
+			let mut transaction = create_test_transaction(
+				"SUCCESS",
+				"hash123",
+				1,
+				None,
+				None,
+				Some(contract_address),
+				None,
+				false,
+			);
+			let Some(TransactionEnvelope::Tx(envelope)) =
+				&mut transaction.0.decoded.as_mut().unwrap().envelope
+			else {
+				panic!("expected a V1 envelope");
+			};
+			envelope.tx.operations = vec![Operation {
+				source_account: None,
+				body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+					host_function: HostFunction::InvokeContract(InvokeContractArgs {
+						contract_address: ScAddress::Contract(ContractId(Hash([0; 32]))),
+						function_name: ScSymbol("send".try_into().unwrap()),
+						args: vec![ScVal::Bytes(vec![0xab; length].try_into().unwrap())]
+							.try_into()
+							.unwrap(),
+					}),
+					auth: Default::default(),
+				}),
+			}]
+			.try_into()
+			.unwrap();
+			let contract_specs = vec![(
+				contract_address.to_string(),
+				StellarFormattedContractSpec {
+					functions: vec![StellarContractFunction {
+						signature: format!("send({spec_type})"),
+						name: "send".to_string(),
+						inputs: vec![StellarContractInput {
+							name: "message".to_string(),
+							kind: spec_type.to_string(),
+							index: 0,
+						}],
+					}],
+					events: vec![],
+				},
+			)];
+			let monitor = create_test_monitor(
+				vec![],
+				conditions
+					.iter()
+					.map(|signature| FunctionCondition {
+						signature: signature.to_string(),
+						expression: None,
+					})
+					.collect(),
+				vec![],
+				vec![],
+			);
+			let mut matched_functions = Vec::new();
+			let mut matched_args = StellarMatchArguments {
+				events: Some(Vec::new()),
+				functions: Some(Vec::new()),
+			};
+
+			filter.find_matching_functions_for_transaction(
+				std::slice::from_ref(&normalized_contract_address),
+				&contract_specs,
+				&transaction,
+				&monitor,
+				&mut matched_functions,
+				&mut matched_args,
+			);
+
+			assert_eq!(
+				matched_functions
+					.iter()
+					.map(|function| function.signature.as_str())
+					.collect::<Vec<_>>(),
+				expected_signature.into_iter().collect::<Vec<_>>(),
+				"{spec_type} and {conditions:?}"
+			);
+		}
+	}
+
+	#[test]
 	fn test_find_matching_functions_with_expression() {
 		let filter = create_test_filter();
 		let mut matched_functions = Vec::new();
@@ -2099,6 +2198,63 @@ mod tests {
 		assert_eq!(matched_events.len(), 1);
 		assert!(matched_events[0].expression.is_none());
 		assert_eq!(matched_events[0].signature, "Transfer(address,uint256)");
+	}
+
+	#[test]
+	fn test_find_matching_events_with_bytes_of_any_length() {
+		let filter = create_test_filter();
+		let contract_address = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+		let encode_bytes = |length| {
+			ScVal::Bytes(vec![0xab; length].try_into().unwrap())
+				.to_xdr_base64(Limits::none())
+				.unwrap()
+		};
+		let event = create_test_stellar_event(
+			contract_address,
+			"tx_hash_123",
+			vec![encode_event_name("Message"), encode_bytes(32)],
+			Some(encode_bytes(40)),
+		);
+		let events =
+			filter.decode_events(&vec![event], &[normalize_address(contract_address)], &[]);
+		let transaction =
+			create_test_transaction("SUCCESS", "tx_hash_123", 1, None, None, None, None, false);
+
+		for (signature, expected_matches) in [
+			("Message(Bytes,Bytes)", 1),
+			("Message(Bytes32,Bytes)", 1),
+			("Message(Bytes32,Bytes40)", 1),
+			("Message(Bytes32,Bytes32)", 0),
+		] {
+			let monitor = create_test_monitor(
+				vec![EventCondition {
+					signature: signature.to_string(),
+					expression: None,
+				}],
+				vec![],
+				vec![],
+				vec![],
+			);
+			let mut matched_events = Vec::new();
+			let mut matched_args = StellarMatchArguments {
+				events: Some(Vec::new()),
+				functions: Some(Vec::new()),
+			};
+
+			filter.find_matching_events_for_transaction(
+				&events,
+				&transaction,
+				&monitor,
+				&mut matched_events,
+				&mut matched_args,
+			);
+
+			assert_eq!(matched_events.len(), expected_matches, "{}", signature);
+			// The match has the signature of the event, as before
+			assert!(matched_events
+				.iter()
+				.all(|event| event.signature == "Message(Bytes32,Bytes40)"));
+		}
 	}
 
 	#[test]
