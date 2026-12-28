@@ -615,8 +615,10 @@ pub fn get_function_signature(
 								}) {
 									true
 								} else {
-									// For basic types, require exact match
+									// For basic types, require exact match. The type of a bytes value has
+									// its length, so `Bytes` in the spec matches any of them
 									input.kind == *arg_type
+										|| (input.kind == "Bytes" && arg_type.starts_with("Bytes"))
 								}
 							})
 				}) {
@@ -756,6 +758,51 @@ pub fn normalize_address(address: &str) -> String {
 /// `true` if the signatures are equivalent, `false` otherwise
 pub fn are_same_signature(signature1: &str, signature2: &str) -> bool {
 	normalize_signature(signature1) == normalize_signature(signature2)
+}
+
+/// Checks if a signature matches the signature of a monitor condition, ignoring case and whitespace.
+///
+/// `Bytes` in the condition matches bytes of any length, because the type of a bytes value has its
+/// length, e.g. `Bytes40`. `BytesN` in the condition, e.g. `Bytes32`, only matches that length.
+///
+/// # Arguments
+/// * `condition` - The signature of the monitor condition
+/// * `signature` - The signature of the function call or event
+///
+/// # Returns
+/// `true` if the signature matches the condition, `false` otherwise
+pub fn matches_condition_signature(condition: &str, signature: &str) -> bool {
+	// Splits after each delimiter, so that nested types are compared too
+	fn split_types(types: &str) -> Vec<&str> {
+		types.split_inclusive([',', '<', '>', ')']).collect()
+	}
+
+	fn is_same_type(condition: &str, actual: &str) -> bool {
+		condition == actual
+			|| matches!(
+				(condition.strip_prefix("bytes"), actual.strip_prefix("bytes")),
+				// Only a delimiter may follow, a custom type can be called `BytesPacket`
+				(Some(delimiter @ ("," | ">" | ")")), Some(actual))
+					if actual.trim_start_matches(|c: char| c.is_ascii_digit()) == delimiter
+			)
+	}
+
+	let condition = normalize_signature(condition);
+	let signature = normalize_signature(signature);
+	let (Some((condition_name, condition_types)), Some((name, types))) =
+		(condition.split_once('('), signature.split_once('('))
+	else {
+		return condition == signature;
+	};
+
+	let condition_types = split_types(condition_types);
+	let types = split_types(types);
+	condition_name == name
+		&& condition_types.len() == types.len()
+		&& condition_types
+			.iter()
+			.zip(&types)
+			.all(|(condition, actual)| is_same_type(condition, actual))
 }
 
 /// Normalizes a Stellar function signature by removing whitespace and converting to lowercase.
@@ -2402,6 +2449,84 @@ mod tests {
 			get_function_signature_from_spec_entry(&nested_udt_func),
 			"nested_udt_function(Vec<Request>)"
 		);
+	}
+
+	#[test]
+	fn test_matches_condition_signature() {
+		for (condition, signature, expected) in [
+			// `Bytes` matches any length
+			("Message(Bytes)", "Message(Bytes)", true),
+			("Message(Bytes)", "Message(Bytes40)", true),
+			(" message( bytes ) ", "Message(Bytes40)", true),
+			("Swap(Address,Bytes,U32)", "Swap(Address,Bytes32,U32)", true),
+			("Batch(Vec<Bytes>)", "Batch(Vec<Bytes32>)", true),
+			(
+				"Batch(Map<String,Bytes>)",
+				"Batch(Map<String,Bytes32>)",
+				true,
+			),
+			// A size only matches that size
+			("Message(Bytes40)", "Message(Bytes40)", true),
+			("Message(Bytes32)", "Message(Bytes40)", false),
+			("Message(Bytes4)", "Message(Bytes40)", false),
+			("Message(Bytes32)", "Message(Bytes)", false),
+			// Everything else has to be equal
+			("Message(Bytes)", "Message(String)", false),
+			("Message(String)", "Message(Bytes40)", false),
+			("Message(Bytes)", "Message(Bytes40,U32)", false),
+			("Message(Bytes,U32)", "Message(Bytes40)", false),
+			("Message(Bytes)", "Message(Vec<Bytes40>)", false),
+			("Message(Bytes)", "Other(Bytes40)", false),
+			("bytes(U32)", "bytes32(U32)", false),
+			("Send(BytesPacket)", "Send(Bytes32Packet)", false),
+			("Send(BytesPacket)", "Send(BytesPacket)", true),
+			("Message", "Message(Bytes40)", false),
+			("Message", "message", true),
+		] {
+			assert_eq!(
+				matches_condition_signature(condition, signature),
+				expected,
+				"{condition} and {signature}"
+			);
+		}
+	}
+
+	#[test]
+	fn test_function_signature_with_bytes_of_any_length() {
+		let get_signature = |kind: &str, bytes: Vec<u8>| {
+			let invoke_op = InvokeHostFunctionOp {
+				host_function: HostFunction::InvokeContract(
+					stellar_xdr::curr::InvokeContractArgs {
+						contract_address: ScAddress::Contract(ContractId(Hash([0; 32]))),
+						function_name: "send".try_into().unwrap(),
+						args: vec![ScVal::Bytes(bytes.try_into().unwrap())]
+							.try_into()
+							.unwrap(),
+					},
+				),
+				auth: vec![].try_into().unwrap(),
+			};
+			let contract_spec = StellarFormattedContractSpec {
+				functions: vec![StellarContractFunction {
+					name: "send".to_string(),
+					signature: format!("send({kind})"),
+					inputs: vec![StellarContractInput {
+						name: "message".to_string(),
+						kind: kind.to_string(),
+						index: 0,
+					}],
+				}],
+				events: vec![],
+			};
+			get_function_signature(&invoke_op, Some(&contract_spec))
+		};
+
+		assert_eq!(get_signature("Bytes", vec![]), "send(Bytes)");
+		assert_eq!(get_signature("Bytes", vec![0xab; 40]), "send(Bytes)");
+		assert_eq!(get_signature("Bytes32", vec![0xab; 32]), "send(Bytes32)");
+		// Not a call of the function in the spec, so the types of the values are used
+		assert_eq!(get_signature("Bytes32", vec![0xab; 40]), "send(Bytes40)");
+		assert_eq!(get_signature("String", vec![0xab; 40]), "send(Bytes40)");
 	}
 
 	#[test]
